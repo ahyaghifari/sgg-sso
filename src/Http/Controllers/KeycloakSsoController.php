@@ -8,7 +8,9 @@ use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\Auth;
 use Laravel\Socialite\Facades\Socialite;
 use Syifa\KeycloakSso\Events\KeycloakLoginSucceeded;
+use Syifa\KeycloakSso\Support\HrisNotifier;
 use Syifa\KeycloakSso\Support\OrgResolver;
+use Syifa\KeycloakSso\Support\RoleSync;
 use Syifa\KeycloakSso\Support\UserResolver;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
@@ -19,7 +21,7 @@ class KeycloakSsoController extends Controller
         return Socialite::driver('keycloak')->redirect();
     }
 
-    public function callback(Request $request, UserResolver $users, OrgResolver $orgs): RedirectResponse
+    public function callback(Request $request, UserResolver $users, OrgResolver $orgs, RoleSync $roleSync): RedirectResponse
     {
         try {
             $kc = Socialite::driver('keycloak')->user();
@@ -63,9 +65,53 @@ class KeycloakSsoController extends Controller
         $request->session()->put('keycloak.groups', $claims['groups'] ?? []);
         $request->session()->put('keycloak.roles', $roles);
 
+        // Opt-in via config('keycloak-sso.roles.sync') — lihat RoleSync. Dijalankan tiap
+        // login (bukan cuma pas user baru dibuat) supaya role lokal ikut ter-update kalau
+        // role di Keycloak berubah belakangan.
+        $roleSync->sync($user, $roles);
+
         KeycloakLoginSucceeded::dispatch($user, $claims, $orgUnits, $roles);
 
         return redirect()->intended(config('keycloak-sso.routes.redirect_after_login', '/'));
+    }
+
+    /**
+     * Klik notifikasi di HRIS: tiket sekali pakai ditukar server-ke-server, lalu login tanpa halaman SSO.
+     * Role tidak disinkron dan event KeycloakLoginSucceeded tidak dikirim, karena tidak ada claim
+     * Keycloak — listener yang membaca role kosong bisa menghapus role yang sudah ada.
+     */
+    public function go(Request $request, HrisNotifier $hris, UserResolver $users, OrgResolver $orgs): RedirectResponse
+    {
+        $data = $hris->redeem((string) $request->query('tiket'));
+
+        if (! $data) {
+            return redirect(config('keycloak-sso.routes.redirect_after_login', '/'));
+        }
+
+        $employee = function_exists('hris_employee') ? hris_employee($data['nip']) : null;
+        $claims = [
+            'sub' => null,
+            'nip' => $data['nip'],
+            'preferred_username' => $data['nip'],
+            'name' => $data['name'],
+            'email' => $data['email'],
+        ];
+
+        try {
+            $user = $users->resolve($claims, $orgs->resolveFromLevelCodes(array_filter($employee['org_unit'] ?? [])), $employee);
+        } catch (HttpException $e) {
+            return redirect()->guest('/')->withErrors(['keycloak' => $e->getMessage()]);
+        }
+
+        // Sudah login sebagai orang yang sama: sesi dibiarkan. Orang lain: sesi lama dibuang.
+        if (Auth::id() != $user->getAuthIdentifier()) {
+            Auth::logout();
+            $request->session()->invalidate();
+            Auth::login($user);
+            $request->session()->regenerate();
+        }
+
+        return redirect()->away($data['url']);
     }
 
     public function logout(Request $request): RedirectResponse

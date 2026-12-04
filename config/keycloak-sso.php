@@ -142,10 +142,31 @@ return [
     | diperiksa lewat helper keycloak_has_role('nama-role') atau event
     | KeycloakLoginSucceeded.
     |
+    | 'sync': false (default) = role cuma disimpan di session, tidak
+    | disentuhkan ke sistem role lokal — pakai ini kalau sistemmu tidak
+    | pakai spatie/laravel-permission atau mau kendalikan role sendiri lewat
+    | listener KeycloakLoginSucceeded. true = tiap login, role Keycloak
+    | user OTOMATIS di-assign ke sistem role lokal via $user->syncRoles()
+    | (trait HasRoles Spatie) — kalau model user tidak punya method itu,
+    | diam-diam diabaikan (package tidak mewajibkan spatie/laravel-permission
+    | terpasang).
+    |
+    | Role yang namanya belum ada di tabel roles lokal TIDAK di-auto-create
+    | (Spatie akan menolaknya) — role tetap didaftarkan/dikelola di sistem
+    | lokal seperti biasa, Keycloak cuma menentukan KEANGGOTAAN user ke role
+    | itu, bukan sumber pendaftaran role baru.
+    |
+    | 'map': nama role Keycloak -> nama role lokal, kalau penamaannya beda.
+    | Kosong = pakai nama Keycloak apa adanya.
+    |
     */
     'roles' => [
         'enabled' => true,
         'client_id' => null, // null = pakai 'client_id' di atas
+        'sync' => false,
+        'map' => [
+            // 'kc-role-name' => 'nama-role-lokal',
+        ],
     ],
 
 ];

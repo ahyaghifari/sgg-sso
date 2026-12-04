@@ -11,6 +11,7 @@ controller, route, maupun logika parsing JWT.
 - Resolusi unit organisasi (departemen/divisi/dst.) via **API HRIS** (`OrgResolver::resolveFromLevelCodes()`, sumber utama), dengan claim `groups` Keycloak sebagai fallback kalau HRIS tidak terjangkau.
 - Pembacaan role dari `resource_access.<client>.roles`.
 - Single logout ke Keycloak.
+- Kirim [notifikasi ke HRIS](#notifikasi-ke-hris) dan login otomatis saat notifikasinya diklik.
 
 **Di luar cakupan** (dan memang tidak seharusnya di sini): pengelolaan atau
 penulisan data ke Keycloak (pembuatan user, grup, dsb.) — itu tetap
@@ -272,6 +273,125 @@ Event::listen(\Syifa\KeycloakSso\Events\KeycloakLoginSucceeded::class, function 
 });
 ```
 
+## Notifikasi ke HRIS
+
+Aplikasi kamu bisa mengirim notifikasi ke karyawan lewat HRIS. Notifikasi muncul di lonceng dan
+halaman Notifikasi HRIS, serta sebagai web push. Saat diklik, halaman tujuan di aplikasi kamu terbuka
+di tab baru.
+
+```
+aplikasi kamu ── hris_notify() ──> HRIS ──> karyawan
+karyawan klik ──> HRIS ──> aplikasi kamu /auth/keycloak/go ──> halaman tujuan (sudah login)
+```
+
+### Persiapan (sekali per aplikasi)
+
+1. **Minta admin HRIS** mendaftarkan aplikasi di panel `/keycloak` → **Aplikasi Terhubung**, lalu
+   tekan **Ubah** pada aplikasi tersebut dan isi:
+
+   | Isian | Keterangan |
+   |---|---|
+   | Alamat Aplikasi | Contoh `https://helpdesk.domain`. Harus sama dengan `APP_URL` aplikasi kamu (termasuk `https`) |
+   | Boleh Kirim Notifikasi | Wajib menyala |
+   | Login Otomatis dari Notifikasi | Menyala = klik langsung login. Mati = aplikasi kamu meminta login seperti biasa |
+
+2. **Isi `.env`** (sama dengan yang dipakai direktori karyawan):
+
+   ```
+   APP_URL=https://helpdesk.domain
+   HRIS_API_BASE_URL=https://hris.domain
+   HRIS_API_TOKEN=token-dari-admin-hris
+   ```
+
+3. Perbarui package (`composer update syifa/keycloak-sso`), lalu `php artisan config:clear`.
+   Tidak ada migration maupun key config baru.
+
+### Mengirim
+
+```php
+hris_notify(
+    nip: '12345',                          // satu NIP, atau array (maks 200)
+    title: 'Tiket #81 perlu persetujuan',  // maks 150 karakter
+    body: 'Diajukan oleh Budi',            // maks 500 karakter, boleh string kosong
+    url: '/tiket/81',                      // halaman yang dibuka saat diklik
+    ref: 'tiket-81-approval',              // opsional, maks 191 karakter
+);
+```
+
+- **Penerima** dicari berdasarkan **NIP**, bukan ID user aplikasi kamu. NIP bisa diambil dari kolom
+  user, atau disimpan dari claim `nip`/`preferred_username` saat login.
+- **`url`** boleh path (`/tiket/81`, `route('tiket.show', $tiket)`) atau URL penuh, asalkan berada di
+  bawah Alamat Aplikasi.
+- **`ref`** mencegah dobel: kiriman dengan `ref` sama ke karyawan yang sama hanya masuk sekali. Pakai
+  `ref` berbeda untuk kejadian berbeda (mis. `tiket-81-approval`, `tiket-81-selesai`).
+
+Nilai balik:
+
+```php
+['sent' => ['12345'], 'not_found' => ['999']]   // not_found: NIP tidak ada atau karyawan nonaktif
+null                                            // tidak terkirim
+```
+
+`null` berarti `HRIS_API_BASE_URL` kosong atau request gagal. Fungsi ini **tidak melempar exception**;
+penyebab kegagalan request tercatat di log aplikasi.
+
+Panggilannya sinkron (timeout 5 detik) dan dibatasi 120 request per menit. Kalau dikirim di dalam
+request user, pakai queue:
+
+```php
+dispatch(fn () => hris_notify($nips, 'Rapat dimajukan', 'Mulai pukul 09.00', '/rapat/7'));
+```
+
+Untuk banyak penerima, kirim satu panggilan berisi array NIP, bukan satu panggilan per orang.
+
+### Login otomatis saat diklik
+
+Berlaku kalau **Login Otomatis dari Notifikasi** menyala. Tidak perlu menulis kode: package sudah
+menyediakan route `/auth/keycloak/go` (prefix `routes.prefix` harus tetap default `auth/keycloak`).
+
+HRIS membuat tiket sekali pakai (berlaku 60 detik), aplikasi kamu menukarnya ke HRIS, lalu user dicari
+dan di-login-kan dengan aturan `config('keycloak-sso.user')` (`match_by`, `provision`, `fill`,
+`active_check`). User yang belum ada dibuat otomatis, sehingga **kolom wajib seperti `password` harus
+nullable atau diisi lewat `fill`**.
+
+Bedanya dengan login SSO biasa, karena login ini tidak lewat Keycloak:
+
+- Role tidak disinkron dan event `KeycloakLoginSucceeded` **tidak** dikirim. Kalau role awal user baru
+  diberikan lewat event itu, berikan juga di tempat lain (mis. event `created` pada model User).
+- `keycloak_groups()` dan `keycloak_has_role()` kosong di sesi tersebut.
+- `$claims` yang diterima `fill`/`match_by` hanya berisi `nip`, `preferred_username`, `name`, `email`
+  (`sub` bernilai `null`).
+- Logout hanya mengakhiri sesi aplikasi kamu.
+- Kalau sedang login sebagai user lain, sesi itu diganti dengan pemilik notifikasi.
+
+Halaman tujuan tetap wajib memeriksa hak akses seperti biasa. Untuk aplikasi berisi data sensitif,
+matikan login otomatis.
+
+### Tanpa package (HTTP langsung)
+
+```
+POST {HRIS}/api/integrasi/notifikasi
+Authorization: Bearer {token}
+Accept: application/json
+
+{"nip": ["12345"], "title": "...", "body": "...", "url": "https://app.domain/tiket/81", "ref": "..."}
+```
+
+`url` wajib URL penuh. Matikan login otomatis kecuali aplikasi tersebut menyediakan route
+`/auth/keycloak/go` sendiri.
+
+### Kalau notifikasi bermasalah
+
+| Gejala | Periksa |
+|---|---|
+| `null`, log berisi 401 | `HRIS_API_TOKEN` salah atau aplikasi nonaktif |
+| Log berisi 403 | **Boleh Kirim Notifikasi** belum menyala |
+| Log berisi 422 | URL di luar Alamat Aplikasi (cek `APP_URL`, `http` vs `https`), NIP kosong/lebih dari 200, atau teks terlalu panjang |
+| NIP masuk `not_found` | NIP tidak ada di HRIS atau karyawan nonaktif |
+| Terkirim tapi tidak muncul lagi | `ref` sudah pernah dipakai untuk karyawan itu |
+| Klik tidak login, hanya ke beranda | Tiket kedaluwarsa, atau penukaran gagal (cek log; **Login Otomatis** dan akses server ke HRIS) |
+| Klik membuka 404 di aplikasi | Package belum diperbarui, route cache lama, atau prefix route diubah |
+
 ## Troubleshooting
 
 **User yang sudah terdaftar duluan (sebelum pakai SSO) tidak ketemu / malah dibuatkan akun baru dobel**
@@ -356,8 +476,8 @@ composer install
 vendor/bin/phpunit
 ```
 
-Terdapat 28 pengujian (`OrgResolverTest`, `UserResolverTest`,
-`HrisDirectoryClientTest`) yang dijalankan menggunakan Orchestra Testbench
+Terdapat 29 pengujian (`OrgResolverTest`, `UserResolverTest`,
+`HrisDirectoryClientTest`, `NotificationLoginTest`) yang dijalankan menggunakan Orchestra Testbench
 dan SQLite in-memory, tanpa memerlukan instans Keycloak sungguhan.
 
 ---

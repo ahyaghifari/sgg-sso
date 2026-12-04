@@ -16,6 +16,14 @@ if (! function_exists('keycloak_has_role')) {
     }
 }
 
+if (! function_exists('hris_notify')) {
+    /** Kirim notifikasi ke karyawan lewat HRIS. Lihat HrisNotifier::send(). */
+    function hris_notify(string|array $nip, string $title, string $body, string $url, ?string $ref = null): ?array
+    {
+        return app(\Syifa\KeycloakSso\Support\HrisNotifier::class)->send($nip, $title, $body, $url, $ref);
+    }
+}
+
 if (! function_exists('hris_employee')) {
     /**
      * Mengambil data karyawan resmi dari HRIS berdasarkan NIP (nama, email,
